@@ -1,10 +1,10 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  一键为哔哩哔哩 Windows PC 客户端注入（免装 Node.js，自动识别安装路径）：
-  1. Re:BilibiliSponsorBlock 完整空降助手（自动/手动跳过、静音、进度条色块、净时长、整片标签与首页角标、标记/预览/提交/投票、弹幕空降、节点测速、白名单与统计）
-  2. 播放页右侧置顶推流广告（小火箭/传奇/图片广告）及首页推荐同款推广卡片彻底去除
-  3. 阻止后台自动静默热更新与全量安装器静默下载（只读 + NTFS 只读 ACL 锁定，零修改主程序目录）
+  一键为哔哩哔哩 Windows PC 客户端注入（免装 Node.js，自动识别安装路径，兼容 v1.16 ~ v1.21.2+）：
+  1. Re:BilibiliSponsorBlock 完整空降助手（原生 UI 融入 B 站设置与播放器控制栏）
+  2. 彻底去除播放页右侧小火箭/传奇推流广告及首页推荐流同款推广卡片
+  3. 自动适配 v1.21.2+ 的 app-asar.sha256 校验，并通过只读 ACL 阻止后台静默热更新覆盖补丁
 #>
 param(
   [switch]$NoRelaunch
@@ -16,12 +16,29 @@ $ResourceDir = Join-Path $env:APPDATA "bilibili\resource"
 $VersionFile = Join-Path $ResourceDir ".version"
 $UpdaterDir = Join-Path $env:LOCALAPPDATA "bilibili-updater"
 $UpdaterPending = Join-Path $UpdaterDir "pending"
+$CurrentSid = "*" + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+
+function Test-IsAdmin {
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $p = New-Object Security.Principal.WindowsPrincipal($id)
+  return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Test-FileWritable {
+  param([string]$Path)
+  try {
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    $fs.Close()
+    return $true
+  } catch {
+    return $false
+  }
+}
 
 function Find-BilibiliExe {
   param([string]$RunningPath)
   if ($RunningPath -and (Test-Path $RunningPath)) { return $RunningPath }
 
-  # 1. Check Registry Uninstall entries (HKCU / HKLM / WOW6432Node)
   $regPaths = @(
     "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
     "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
@@ -43,7 +60,6 @@ function Find-BilibiliExe {
     }
   }
 
-  # 2. Check common install folders across drives
   $commonRel = @(
     "Program Files\bilibili\哔哩哔哩.exe",
     "Program Files (x86)\bilibili\哔哩哔哩.exe",
@@ -62,7 +78,6 @@ function Find-BilibiliExe {
     if (Test-Path $c) { return $c }
   }
 
-  # 3. Check Start Menu & Desktop shortcuts (.lnk)
   try {
     $wsh = New-Object -ComObject WScript.Shell
     $lnkDirs = @(
@@ -100,6 +115,22 @@ if ($procs.Count -gt 0) {
 }
 $BiliExe = Find-BilibiliExe -RunningPath $runningExe
 
+# If v1.21.2+ app-asar.sha256 exists in Program Files and isn't writable, auto-elevate cleanly via UAC
+$Sha256File = $null
+if ($BiliExe) {
+  $candSha = Join-Path (Split-Path -Parent $BiliExe) "resources\app-asar.sha256"
+  if (Test-Path $candSha) {
+    $Sha256File = $candSha
+    if (-not (Test-FileWritable $Sha256File) -and -not (Test-IsAdmin)) {
+      Write-Host "[提示] 检测到 B 站 v1.21.2+ 校验文件位于受保护目录，正在请求管理员权限..." -ForegroundColor Yellow
+      $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+      if ($NoRelaunch) { $argList += "-NoRelaunch" }
+      $ep = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $argList -Wait -PassThru
+      exit $ep.ExitCode
+    }
+  }
+}
+
 # 2. Unlock .version temporarily (in case re-patching) and ensure .temp is a normal directory
 if (Test-Path $VersionFile) {
   & icacls $VersionFile /reset 2>$null | Out-Null
@@ -119,11 +150,27 @@ if (Test-Path $TempDir) {
 Write-Host "[2/4] 正在备份并注入补丁到当前热更新包..." -ForegroundColor Yellow
 & (Join-Path $PatchRoot "tools\asar-patcher.ps1") -Mode "patch" -ResourceDir $ResourceDir -SrcDir (Join-Path $PatchRoot "src")
 
+# 3.5 For Bilibili v1.21.2+: sync resources\app-asar.sha256 with patched ASAR SHA-256 so verify.js passes!
+if ($Sha256File -and (Test-Path $VersionFile)) {
+  $ver = (Get-Content -Raw $VersionFile).Trim()
+  $md5 = [BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($ver))).Replace("-","").ToLower().Substring(0,16)
+  $patchedAsar = Join-Path $ResourceDir "$md5.asar"
+  if (Test-Path $patchedAsar) {
+    $shaBak = $Sha256File + ".bak"
+    if (-not (Test-Path $shaBak)) {
+      Copy-Item $Sha256File $shaBak -Force
+    }
+    $newSha = (Get-FileHash $patchedAsar -Algorithm SHA256).Hash.ToLower()
+    [IO.File]::WriteAllText($Sha256File, "$newSha`n", (New-Object Text.UTF8Encoding($false)))
+    Write-Host "[2.5/4] 已同步更新 v1.21.2+ 校验文件 (app-asar.sha256) 以通过原生校验。" -ForegroundColor Green
+  }
+}
+
 # 4. Block background silent hot-updates & electron-updater full-installer staging
 Write-Host "[3/4] 正在加固防自动更新（只读 + NTFS 只读 ACL 锁定 .version 与 bilibili-updater\pending）..." -ForegroundColor Yellow
 if (Test-Path $VersionFile) {
   (Get-Item -Force $VersionFile).IsReadOnly = $true
-  & icacls $VersionFile /inheritance:r /grant:r "*S-1-1-0:(R)" /grant:r "*S-1-5-32-544:(R,WDAC)" /grant:r "*S-1-5-18:(R)" /grant:r "${env:USERNAME}:(R,WDAC)" | Out-Null
+  & icacls $VersionFile /inheritance:r /grant:r "*S-1-1-0:(R)" /grant:r "*S-1-5-32-544:(R,WDAC)" /grant:r "*S-1-5-18:(R)" /grant:r "${CurrentSid}:(R,WDAC)" | Out-Null
 }
 
 if (-not (Test-Path $UpdaterDir)) {
@@ -134,7 +181,7 @@ if (Test-Path $UpdaterPending) {
   Remove-Item -Path $UpdaterPending -Recurse -Force -ErrorAction SilentlyContinue
 }
 New-Item -ItemType Directory -Path $UpdaterPending -Force | Out-Null
-& icacls $UpdaterPending /inheritance:r /grant:r "*S-1-1-0:(RX)" /grant:r "*S-1-5-32-544:(RX,WDAC)" /grant:r "*S-1-5-18:(RX)" /grant:r "${env:USERNAME}:(RX,WDAC)" | Out-Null
+& icacls $UpdaterPending /inheritance:r /grant:r "*S-1-1-0:(RX)" /grant:r "*S-1-5-32-544:(RX,WDAC)" /grant:r "*S-1-5-18:(RX)" /grant:r "${CurrentSid}:(RX,WDAC)" | Out-Null
 
 # 5. Relaunch Bilibili PC client
 if (-not $NoRelaunch -and $BiliExe -and (Test-Path $BiliExe)) {

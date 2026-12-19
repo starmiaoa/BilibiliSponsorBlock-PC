@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  一键将哔哩哔哩 Windows PC 客户端无损恢复为原始未修改状态（并解除自动更新 NTFS ACL 锁定）。
+  一键将哔哩哔哩 Windows PC 客户端无损恢复为原始未修改状态（还原 ASAR、app-asar.sha256 并解除自动更新锁定）。
 #>
 param(
   [switch]$NoRelaunch
@@ -12,6 +12,23 @@ $PatchRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ResourceDir = Join-Path $env:APPDATA "bilibili\resource"
 $VersionFile = Join-Path $ResourceDir ".version"
 $UpdaterPending = Join-Path $env:LOCALAPPDATA "bilibili-updater\pending"
+
+function Test-IsAdmin {
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $p = New-Object Security.Principal.WindowsPrincipal($id)
+  return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Test-FileWritable {
+  param([string]$Path)
+  try {
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    $fs.Close()
+    return $true
+  } catch {
+    return $false
+  }
+}
 
 function Find-BilibiliExe {
   param([string]$RunningPath)
@@ -56,6 +73,24 @@ if ($procs.Count -gt 0) {
   Start-Sleep -Seconds 2
 }
 $BiliExe = Find-BilibiliExe -RunningPath $runningExe
+
+# Restore v1.21.2+ app-asar.sha256 if backed up
+if ($BiliExe) {
+  $shaFile = Join-Path (Split-Path -Parent $BiliExe) "resources\app-asar.sha256"
+  $shaBak = $shaFile + ".bak"
+  if (Test-Path $shaBak) {
+    if (-not (Test-FileWritable $shaFile) -and -not (Test-IsAdmin)) {
+      Write-Host "[提示] 需要管理员权限以恢复 app-asar.sha256，正在请求提升..." -ForegroundColor Yellow
+      $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+      if ($NoRelaunch) { $argList += "-NoRelaunch" }
+      $ep = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $argList -Wait -PassThru
+      exit $ep.ExitCode
+    }
+    Copy-Item $shaBak $shaFile -Force
+    Remove-Item $shaBak -Force -ErrorAction SilentlyContinue
+    Write-Host "[Restore] 已恢复原版校验文件: $shaFile" -ForegroundColor Green
+  }
+}
 
 if (Test-Path $VersionFile) {
   & icacls $VersionFile /reset 2>$null | Out-Null
