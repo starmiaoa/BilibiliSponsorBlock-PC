@@ -659,6 +659,7 @@ import {
       .bili-sb-pop-body {
         padding: 12px;
         overflow-y: auto;
+        overscroll-behavior: contain;
         flex: 1;
       }
       .bili-sb-pop-body::-webkit-scrollbar { width: 5px; }
@@ -1142,6 +1143,9 @@ import {
       pop.id = "bili-sb-popover";
       for (const ev of ["mousedown", "pointerdown", "dblclick", "click"]) {
         pop.addEventListener(ev, (e) => e.stopPropagation());
+      }
+      for (const ev of ["wheel", "mousewheel", "DOMMouseScroll"]) {
+        pop.addEventListener(ev, (e) => e.stopPropagation(), { passive: true });
       }
       playerWrap.appendChild(pop);
     }
